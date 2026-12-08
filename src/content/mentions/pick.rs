@@ -5,21 +5,26 @@
 use crate::error::ContentError;
 use crate::model::{Conversation, Person};
 
-/// Choose the person a `@{query}` refers to. One candidate wins; among several,
-/// a unique exact display-name or email match wins; anything else is an error.
-pub fn pick_person(query: &str, people: &[Person]) -> Result<(String, String), ContentError> {
-    let resolved = |p: &Person| {
-        let name = p.display_name.clone().unwrap_or_else(|| query.to_owned());
-        (p.mri.clone().unwrap_or_default(), name)
-    };
-    let candidates: Vec<&Person> = people.iter().filter(|p| p.mri.is_some()).collect();
+/// Outcome of choosing one person for a free-text query.
+#[derive(Debug)]
+pub enum Pick<'a> {
+    One(&'a Person),
+    NotFound,
+    Ambiguous(Vec<&'a Person>),
+}
+
+/// Choose among `candidates` deterministically: one candidate wins; among
+/// several, a unique exact display-name or email match wins; anything else is
+/// ambiguous (never "first result").
+pub fn pick_unique<'a>(query: &str, candidates: Vec<&'a Person>) -> Pick<'a> {
     match candidates.as_slice() {
-        [] => Err(ContentError::MentionNotFound(query.to_owned())),
-        [one] => Ok(resolved(one)),
+        [] => Pick::NotFound,
+        [one] => Pick::One(one),
         many => {
             let q = query.to_lowercase();
-            let exact: Vec<&&Person> = many
+            let exact: Vec<&Person> = many
                 .iter()
+                .copied()
                 .filter(|p| {
                     p.display_name
                         .as_deref()
@@ -27,9 +32,24 @@ pub fn pick_person(query: &str, people: &[Person]) -> Result<(String, String), C
                         || p.email_addresses.iter().any(|e| e.to_lowercase() == q)
                 })
                 .collect();
-            if let [one] = exact.as_slice() {
-                return Ok(resolved(one));
+            match exact.as_slice() {
+                [one] => Pick::One(one),
+                _ => Pick::Ambiguous(candidates),
             }
+        }
+    }
+}
+
+/// Choose the person a `@{query}` refers to, among people with an MRI.
+pub fn pick_person(query: &str, people: &[Person]) -> Result<(String, String), ContentError> {
+    let candidates = people.iter().filter(|p| p.mri.is_some()).collect();
+    match pick_unique(query, candidates) {
+        Pick::One(p) => {
+            let name = p.display_name.clone().unwrap_or_else(|| query.to_owned());
+            Ok((p.mri.clone().unwrap_or_default(), name))
+        }
+        Pick::NotFound => Err(ContentError::MentionNotFound(query.to_owned())),
+        Pick::Ambiguous(many) => {
             let candidates = many
                 .iter()
                 .take(6)

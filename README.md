@@ -23,7 +23,8 @@ holds — the same way the app itself talks to the backend.
 | Auth / credential extraction (macOS) | ✅ working |
 | Chats, messages, threads, posting, editing, reactions | ✅ working |
 | Channel list / search (channels you follow) | ✅ working |
-| Team list / search, user search, calendar (via `auth login`) | ✅ working |
+| Team list / search, user search, calendar events (via `auth login`) | ✅ working |
+| Calendar: create recurring events, multiple calendars | ⏳ not supported |
 | Seed the m365 CLI (`auth seed m365`) with a Graph token | ✅ working |
 | Team join | ⏳ deferred (write op; endpoint unverified) |
 | `auth login` + all commands, on macOS / Windows / Linux | ✅ cross-platform (device-code; no Teams app) |
@@ -92,7 +93,17 @@ xteams thread read <conversation> [root-id] [-O FMT]    # one thread: root + rep
 xteams team list                                        # teams you belong to (needs `xteams auth login`)
 xteams team search <query>                              # find teams by name
 xteams user search <query>                              # find people by name / email
-xteams calendar upcoming [-d DAYS]                      # upcoming calendar events (default 7 days)
+xteams calendar list --from WHEN [-d DAYS] [-r]         # events from WHEN on (-d default 7; -r: days back, newest first)
+xteams calendar list --range START..END [-r]            # events in a range (date-only END includes that day)
+xteams calendar upcoming [-d DAYS] [-r]                 # same as `calendar list --from now`
+xteams calendar get <id> [--series] [-O FMT]            # one event: attendees, join link, description
+xteams calendar new --subject S --start WHEN [--end WHEN | --duration 45m] [--all-day]
+                    [--location L] [--attendee WHO]... [--optional WHO]... [--online]
+                    [--show-as busy|free|...] [--content TEXT|-] [-I FMT]
+xteams calendar edit <id> [--series] [same options] [--add-attendee WHO]...
+                    [--add-optional WHO]... [--remove-attendee WHO]... [--timed]
+xteams calendar delete <id> [--series] [--comment TEXT] # --comment: cancel with a message
+xteams calendar rsvp <id> accept|tentative|decline [--series] [--comment TEXT] [--no-send]
 ```
 
 `<conversation>` is a Teams conversation id — a channel (`19:...@thread.tacv2`)
@@ -173,6 +184,38 @@ xteams message read 19:abc@thread.tacv2 1699999999999 -O markdown
 (`--pandoc-standalone`, `--pandoc-css=water.css`, `--pandoc-metadata title=Doc`);
 value-taking options may use a space or `=`, others use `=`. `pandoc` must be on
 `PATH` for any `pandoc:` format.
+
+### Calendar
+
+Calendar commands need `xteams auth login`. Times are entered and shown in your
+system time zone; pass `--timezone <IANA name>` (e.g. `--timezone Europe/London`)
+to any `calendar` command to use another.
+
+- **WHEN** is `now`, `today`, `tomorrow`, `yesterday`, `2026-12-10`,
+  `2026-12-10 14:00` (or `2026-12-10T14:00`), or RFC 3339 with an offset
+  (`2026-12-10T05:00:00Z`). A time without an offset is in the calendar time zone;
+  one with an offset is an exact moment and is sent to Outlook in UTC — so for a recurring
+  meeting, leave the offset off to keep it at the same local time across DST
+  changes. All-day events take dates; their `--end` is the last day.
+- **WHO** is an email address, or a name that people search must match to exactly
+  one person.
+- `calendar list` prints each event's id under it; `get`, `edit`, `delete`, and
+  `rsvp` take that id. `--series` targets the whole recurring series of an
+  occurrence.
+- `new` and `edit` notify attendees right away (invites / updates).
+- `--online` makes a Teams meeting; Teams can't turn that off again. Editing a
+  Teams meeting's description keeps its join link.
+- The description comes from `--content` (`--content -` reads stdin), in markdown
+  by default (`-I` as for messages).
+
+```sh
+xteams calendar list --from today -d 1
+xteams calendar list --range 2026-12-01..2026-12-07 --reverse
+xteams calendar new --subject "Design review" --start "2026-12-10 14:00" --duration 1h \
+  --attendee jane@contoso.com --online --content "**Agenda**: the new API"
+xteams calendar edit <id> --start "2026-12-10 15:00"      # moves it, keeping its length
+xteams calendar rsvp <id> tentative --comment "May be late"
+```
 
 ### Examples
 

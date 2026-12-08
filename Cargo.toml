@@ -33,6 +33,7 @@ etcetera = "0.11.0"
 pulldown-cmark = "0.13.4"
 htmd = "0.5.4"
 html2text = "0.17.1"
+jiff = "1.1.0"
 
 # Cookie decryption deps are platform-specific: macOS reads the Keychain key
 # (`security-framework`); Windows DPAPI-unwraps + AES-256-GCM (`windows-sys` +

@@ -5,11 +5,15 @@
 use eyre::Result;
 use serde::Serialize;
 
+mod calendar;
+
+pub use calendar::EventDetail;
+
 use crate::content::html_to_preview;
 
 use crate::model::{
-    AuthAction, AuthStatus, CalendarEvent, Conversation, Message, MessageAction, Person,
-    SeedResult, Team, Thread, TokenInfo,
+    AuthAction, AuthStatus, Conversation, Message, MessageAction, Person, SeedResult, Team, Thread,
+    TokenInfo,
 };
 
 pub trait DisplayOutput {
@@ -136,41 +140,6 @@ impl DisplayOutput for Team {
             "{}\n    {}  ({count} channel{plural})",
             self.id, self.display_name
         )
-    }
-}
-
-impl DisplayOutput for CalendarEvent {
-    fn display_output(&self) -> String {
-        let when = self
-            .start
-            .as_ref()
-            .and_then(|s| s.date_time.as_deref())
-            .unwrap_or("");
-        let subject = self.subject.as_deref().unwrap_or("(no subject)");
-        let mut line = format!("[{when}] {subject}");
-        if let Some(name) = self
-            .organizer
-            .as_ref()
-            .and_then(|o| o.email_address.as_ref())
-            .and_then(|e| e.name.as_deref())
-        {
-            line.push_str(&format!("  — {name}"));
-        }
-        if let Some(place) = self
-            .location
-            .as_ref()
-            .and_then(|l| l.display_name.as_deref())
-            .filter(|p| !p.is_empty())
-        {
-            line.push_str(&format!("  @ {place}"));
-        }
-        if self.is_online_meeting {
-            line.push_str("  (online)");
-        }
-        if self.is_cancelled {
-            line.push_str("  [CANCELLED]");
-        }
-        line
     }
 }
 

@@ -12,7 +12,7 @@
 
 mod pick;
 
-pub use pick::{pick_channel, pick_person};
+pub use pick::{Pick, pick_channel, pick_person, pick_unique};
 
 use serde::Serialize;
 

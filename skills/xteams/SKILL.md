@@ -3,11 +3,11 @@ name: xteams
 description: >-
   Read and send Microsoft Teams messages from the command line with the
   `xteams` CLI — list chats and channels, read and post messages, reply in
-  threads, react with emoji, search teams and people, and view your calendar,
+  threads, react with emoji, search teams and people, and manage your calendar,
   all without a Microsoft Graph app registration. Use whenever a task involves
   Microsoft Teams (or MS Teams) from a terminal or script — reading a chat or
   channel, posting or editing a message, replying to a thread, reacting,
-  finding a person or team, or checking upcoming meetings.
+  finding a person or team, or checking, scheduling, or answering meetings.
 license: MIT
 compatibility: >-
   Requires the `xteams` binary on PATH. macOS reads the signed-in New Teams
@@ -118,11 +118,21 @@ xteams thread read <CONV> [ROOT_ID] [-O FMT]      # one thread: root + replies, 
 xteams team list                        # teams you belong to
 xteams team search <QUERY>              # teams by name
 xteams user search <QUERY>              # people by name / email
-xteams calendar upcoming [-d DAYS]      # upcoming events (default 7 days)
+xteams calendar list --from WHEN [-d DAYS] [-r]   # WHEN: now, today, 2026-12-10, "2026-12-10 14:00"
+xteams calendar list --range START..END [-r]      # date-only END includes that day; -r newest first
+xteams calendar upcoming [-d DAYS]                # = list --from now (default 7 days)
+xteams calendar get <ID> [--series] [-O FMT]      # attendees, join link, description
+xteams calendar new --subject S --start WHEN [--end WHEN | --duration 45m] [--all-day] \
+  [--attendee WHO]... [--optional WHO]... [--online] [--location L] [--content TEXT|-]
+xteams calendar edit <ID> [--series] [--subject|--start|--end|--duration|--location|--online|--content ...] \
+  [--add-attendee WHO]... [--add-optional WHO]... [--remove-attendee WHO]...
+xteams calendar delete <ID> [--series] [--comment TEXT]
+xteams calendar rsvp <ID> accept|tentative|decline [--comment TEXT] [--no-send]
 ```
 
-> The command is `calendar upcoming`, **not** `calendar list`. `team join`
-> exists in the CLI but is deferred and not functional — do not rely on it.
+> Event ids come from `calendar list`. WHO is an email or a name people search
+> resolves to exactly one person. `team join` exists in the CLI but is deferred
+> and not functional — do not rely on it.
 
 ## Message content & formats
 
@@ -195,8 +205,12 @@ Field names as emitted by `-j`:
   `.[].channels[].displayName`.
 - **user search** → people: `.[].DisplayName`, `.[].EmailAddresses[]`,
   `.[].JobTitle`, `.[].MRI` (their Teams id).
-- **calendar upcoming** → `.[].subject`, `.[].start.dateTime`, `.[].end.dateTime`,
-  `.[].location.displayName`, `.[].isOnlineMeeting`, `.[].webLink`.
+- **calendar list/upcoming** → `.[].id`, `.[].subject`, `.[].start.dateTime`,
+  `.[].end.dateTime` (wall clock in the event zone), `.[].location.displayName`,
+  `.[].isOnlineMeeting`, `.[].onlineMeeting.joinUrl`, `.[].responseStatus.response`,
+  `.[].type`, `.[].seriesMasterId`, `.[].webLink`.
+- **calendar get/new/edit** → one event object (same fields plus `.attendees[]`,
+  `.body.content`).
 
 ```sh
 # Find a chat by the other person's name, then read its last 20 messages as markdown
@@ -238,7 +252,10 @@ xteams -j calendar upcoming -d 3 | jq -r '.[] | "\(.start.dateTime) \(.subject)"
 
 ## Gotchas
 
-- The calendar verb is `upcoming`, not `list`.
+- `calendar list` needs `--from WHEN` or `--range START..END`; `calendar upcoming`
+  is `list --from now`. Times are in the system time zone unless `--timezone`.
+- `calendar new`/`edit`/`delete`/`rsvp` notify real people (invites, updates,
+  cancellations, responses) — confirm with the user first.
 - `message react` requires the emoji argument — there is no default.
 - In `-j` mode, message bodies default to raw Teams **HTML** (`keep`); add
   `-O markdown` for Markdown.

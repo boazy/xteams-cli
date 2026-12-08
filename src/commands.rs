@@ -46,6 +46,8 @@ async fn dispatch_inner(cli: Cli) -> Result<()> {
         Command::Thread { verb } => thread::dispatch(verb, cookies, json, pandoc).await,
         Command::Message { verb } => message::dispatch(verb, cookies, json, pandoc).await,
         Command::User { verb } => user::dispatch(verb, json).await,
-        Command::Calendar { verb } => calendar::dispatch(verb, json).await,
+        Command::Calendar { timezone, verb } => {
+            calendar::dispatch(*verb, timezone, json, pandoc).await
+        }
     }
 }

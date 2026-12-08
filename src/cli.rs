@@ -5,6 +5,10 @@ use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
 
+mod calendar;
+
+pub use calendar::*;
+
 #[derive(Debug, Parser)]
 #[command(
     name = "xteams",
@@ -70,8 +74,12 @@ pub enum Command {
     },
     /// Your calendar (Microsoft Graph).
     Calendar {
+        /// Time zone for event times you enter and see (IANA name, e.g.
+        /// Europe/London; default: the system zone).
+        #[arg(long, global = true, value_name = "TZ")]
+        timezone: Option<String>,
         #[command(subcommand)]
-        verb: CalendarVerb,
+        verb: Box<CalendarVerb>,
     },
 }
 
@@ -170,12 +178,6 @@ pub enum UserVerb {
     Search(QueryArgs),
 }
 
-#[derive(Debug, Subcommand)]
-pub enum CalendarVerb {
-    /// List upcoming events.
-    Upcoming(CalendarUpcomingArgs),
-}
-
 #[derive(Debug, clap::Args)]
 pub struct ChatListArgs {
     /// Number of recent chats to list.
@@ -199,13 +201,6 @@ pub struct TeamRefArgs {
 pub struct QueryArgs {
     /// Search query.
     pub query: String,
-}
-
-#[derive(Debug, clap::Args)]
-pub struct CalendarUpcomingArgs {
-    /// Number of days ahead to include.
-    #[arg(short = 'd', long, default_value_t = 7)]
-    pub days: i64,
 }
 
 #[derive(Debug, clap::Args)]

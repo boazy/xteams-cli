@@ -1,5 +1,8 @@
 //! Serde types for chat-service responses (parsed at the boundary).
 
+mod calendar;
+
+pub use calendar::*;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Deserialize)]
@@ -158,62 +161,6 @@ pub struct Channel {
     pub is_general: bool,
     #[serde(rename = "isFavorite", default)]
     pub is_favorite: bool,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct CalendarView {
-    #[serde(default)]
-    pub value: Vec<CalendarEvent>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CalendarEvent {
-    #[serde(default)]
-    pub subject: Option<String>,
-    #[serde(default)]
-    pub start: Option<DateTimeZone>,
-    #[serde(default)]
-    pub end: Option<DateTimeZone>,
-    #[serde(default)]
-    pub location: Option<Location>,
-    #[serde(rename = "isAllDay", default)]
-    pub is_all_day: bool,
-    #[serde(rename = "isCancelled", default)]
-    pub is_cancelled: bool,
-    #[serde(rename = "isOnlineMeeting", default)]
-    pub is_online_meeting: bool,
-    #[serde(rename = "webLink", default)]
-    pub web_link: Option<String>,
-    #[serde(default)]
-    pub organizer: Option<Organizer>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DateTimeZone {
-    #[serde(rename = "dateTime", default)]
-    pub date_time: Option<String>,
-    #[serde(rename = "timeZone", default)]
-    pub time_zone: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Location {
-    #[serde(rename = "displayName", default)]
-    pub display_name: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Organizer {
-    #[serde(rename = "emailAddress", default)]
-    pub email_address: Option<EmailAddress>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct EmailAddress {
-    #[serde(default)]
-    pub name: Option<String>,
-    #[serde(default)]
-    pub address: Option<String>,
 }
 
 #[derive(Debug, Serialize)]

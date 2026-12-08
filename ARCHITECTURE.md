@@ -39,6 +39,7 @@ return typed values; a single renderer prints human text or JSON.
 |------|----------------|
 | `src/main.rs` | Entry; `#[tokio::main]`; parse CLI; dispatch. |
 | `src/cli.rs` | clap derive: two-tier `<noun> <verb>` tree + global `--cookies`, `-j/--json`. |
+| `src/cli/calendar.rs` | `calendar` verbs and options (`--timezone` is declared on the `calendar` command in `cli.rs`). |
 | `src/link.rs` | Parse Teams deep links (`/l/…` URLs) into `TeamsDeepLinkFields`; resolve a conversation argument that may be a link. |
 | `src/creds.rs` | Cookie-extraction root: shared `TeamsCookies`, SQLite read + value post-processing; dispatches to a per-OS `imp`. |
 | `src/creds/macos.rs` | macOS (tested): Keychain secret → PBKDF2-HMAC-SHA1 → AES-128-CBC. |
@@ -58,20 +59,27 @@ return typed values; a single renderer prints human text or JSON.
 | `src/api/chat.rs` | Chat-service (IC3) ops: conversations, messages, threads, post/edit/react. |
 | `src/api/csa.rs` | chatsvcagg (CSA) team/channel roster (`Authorization: Bearer`). |
 | `src/api/substrate.rs` | substrate.office.com people search. |
-| `src/api/calendar.rs` | Microsoft Graph calendar view. |
+| `src/api/calendar.rs` | Microsoft Graph calendar: `calendarView` (paged), event get/create/update/delete/cancel, RSVP. |
 | `src/seed.rs` | `auth seed <target>`: mint a Graph token + identity, orchestrate the writers (`TokenType` = refresh/access). |
 | `src/seed/connection.rs` | Pure builders for the m365 CLI `connection.json` (+ all-connections upsert); unit-tested. |
 | `src/seed/msal_cache.rs` | Pure MSAL-cache key derivation + `build_cache` (family RT for silent renewal); unit-tested. |
 | `src/seed/store.rs` | m365 store file I/O — connection + MSAL-cache writes/merge (home-dir paths) → `SeedError`. |
-| `src/model.rs` | serde response types + result/status types. |
+| `src/model.rs` | serde response types + result/status types; re-exports `model/calendar.rs`. |
+| `src/model/calendar.rs` | Graph event types (`EventId` newtype, `CalendarEvent`, `Attendee`, …), write bodies (`EventWrite`, `RsvpWrite`), `CalendarAction`. |
 | `src/output.rs` | `DisplayOutput` trait, `render(value, json)`, list/message formatting. |
+| `src/output/calendar.rs` | Event summary line, `EventDetail`, `CalendarAction` rendering. |
+| `src/calendar.rs` | Calendar domain root (no network), see §5.3. |
+| `src/calendar/time.rs` | `EventZone` (IANA zone: `--timezone` or system) + `TimeInput`/`TimeRange` parsing (unit-tested). |
+| `src/calendar/window.rs` | `Window`: `--from/--days/--reverse` and `--range` → UTC bounds + order (unit-tested). |
+| `src/calendar/schedule.rs` | `plan`: start/end for `new`/`edit` (defaults, keep length, all-day dates) (unit-tested). |
+| `src/calendar/blob.rs` | `MeetingBody`: split an online-meeting body around its Teams join block (unit-tested). |
 | `src/content.rs` | Message-content format model (`ContentInputFormat`/`ContentOutputFormat`), `-I/-O/-f` parsing + resolution, the `to_teams_html`/`from_teams_html`/`apply_output` conversions, and `split_pandoc_args` (unit-tested). |
 | `src/content/convert.rs` | Native conversions: markdown→HTML (pulldown-cmark), HTML→markdown (htmd), HTML→text (html2text); `plain_to_html`. |
 | `src/content/pandoc.rs` | Delegated conversions via the `pandoc` binary + `--pandoc-<option>` argv splitting; rejects reserved `--from/--to/--output` (unit-tested). |
 | `src/content/mentions.rs` | `@{…}` mention tokens: quote-aware HTML token parse (`parse`/`MentionDoc::assemble`) and the `Mention` wire entries — see §5.2 (unit-tested). |
-| `src/content/mentions/pick.rs` | Deterministic candidate selection for mention queries: `pick_person` (substrate results), `pick_channel` (conversation-list topics) — never "first result" (unit-tested). |
-| `src/error.rs` | Typed `thiserror` errors: `CredsError`, `AuthError`, `ApiError`, `OAuthError`, `TokenStoreError`, `SeedError`, `ContentError`. |
-| `src/commands/*.rs` | One module per noun; handlers return data values, never print. |
+| `src/content/mentions/pick.rs` | Deterministic person/channel selection: `pick_unique` (shared with calendar attendees), `pick_person` (substrate results), `pick_channel` (conversation-list topics) — never "first result" (unit-tested). |
+| `src/error.rs` | Typed `thiserror` errors: `CredsError`, `AuthError`, `ApiError`, `OAuthError`, `TokenStoreError`, `SeedError`, `ContentError`, `CalendarError`. |
+| `src/commands/*.rs` | One module per noun; handlers return data values, never print. `commands/calendar/` adds `write.rs` (new/edit) and `attendees.rs` (WHO resolution, add/remove). |
 | `poc/` | Throwaway Python discovery scripts (credential PoC, endpoint/audience probes). |
 
 ## 3. Credential extraction (`creds/`)
@@ -192,7 +200,9 @@ rotated) only when a token is missing/expired. `xteams auth logout` deletes the 
 |----|---------------|----------|-------|
 | Teams/channel roster | `GET https://teams.microsoft.com/api/csa/{region}/api/v1/teams/users/me/updates` | `chatsvcagg.teams.microsoft.com` | Response `teams[]`, each with `channels[]`; `{region}` from `authz` (never hardcoded). |
 | People search | `POST https://substrate.office.com/search/api/v1/suggestions?scenario=powerbar` | `substrate.office.com` | Body `EntityRequests:[{Query:{QueryString,DisplayQueryString},EntityType:"People",Size,Fields}]` + `cvid`/`logicalId` UUIDs; headers `Origin`/`Referer` = `teams.microsoft.com` (**400** without these). Response `Groups[].Suggestions[]`. |
-| Calendar | `GET https://graph.microsoft.com/v1.0/me/calendarView?startDateTime=&endDateTime=` | `graph.microsoft.com` (`Calendars.ReadWrite`) | `Prefer: outlook.timezone="UTC"`; response `value[]`. |
+| Calendar view | `GET https://graph.microsoft.com/v1.0/me/calendarView?startDateTime=&endDateTime=&$orderby=&$select=&$top=` | `graph.microsoft.com` (`Calendars.ReadWrite`) | `Prefer` header per §5.3; response `value[]` + `@odata.nextLink` paging. |
+| Event get / create / edit / delete | `GET`/`PATCH`/`DELETE https://graph.microsoft.com/v1.0/me/events/{id}`, `POST …/me/events` | `graph.microsoft.com` | Create sends invitations; PATCH sends updates and replaces `attendees` wholesale; DELETE by the organizer cancels for attendees. |
+| Event cancel / RSVP | `POST …/me/events/{id}/cancel` `{comment}`; `POST …/{id}/accept\|tentativelyAccept\|decline` `{comment, sendResponse}` | `graph.microsoft.com` | Cancel: organizer only. RSVP: attendee only (organizer → 400); 202. |
 
 ### Endpoint reference (chat service / IC3)
 
@@ -282,8 +292,61 @@ escapes a literal `@{`. Token forms:
 `MentionDoc::assemble` re-emits the HTML with the spans and returns the
 `Mention` entries; `api/chat.rs::compose_body` attaches them (JSON-encoded
 string) as `properties.mentions` on POST/PUT when non-empty. `parse`/`assemble`
-(`mentions.rs`) and `pick_person`/`pick_channel` (`mentions/pick.rs`) are pure
-and unit-tested.
+(`mentions.rs`) and `pick_unique`/`pick_person`/`pick_channel` (`mentions/pick.rs`)
+are pure and unit-tested. `pick_unique` is shared with calendar attendee lookup.
+
+### 5.3 Calendar (`calendar/`, `api/calendar.rs`, `commands/calendar/`)
+
+- **Event zone.** Times are entered and shown in one IANA zone: the
+  `calendar`-level global `--timezone`, else the system zone
+  (`calendar::time::EventZone`; errors if the system zone has no IANA name). Every
+  Graph request sends `Prefer: outlook.timezone="<zone>",
+  outlook.body-content-type="html", IdType="ImmutableId"`, so event times read back
+  as wall-clock times in that zone, bodies are HTML, and event ids (`EventId`
+  newtype, percent-encoded in paths) survive folder moves. Writes
+  (`calendar::schedule::Moment`) send a time without an offset as
+  `{dateTime: <wall clock>, timeZone: <event zone>}` (Graph accepts IANA names),
+  and a time with an offset or `Z` as `{dateTime: <UTC wall clock>, timeZone:
+  "UTC"}` — exact, including inside a DST fold, and on series edits too (by
+  design: pass an offset only when you mean a fixed instant). An end derived from
+  `--duration`/default length/kept length takes the start's kind. Verified live:
+  Graph stores the sent zone as `originalStartTimeZone` (`UTC` vs the event zone).
+- **Times** (`TimeInput`): `now`, `today`/`tomorrow`/`yesterday`, `YYYY-MM-DD`,
+  `YYYY-MM-DD[T ]HH:MM[:SS]` (wall clock in the zone; inside a DST fold the earlier
+  occurrence), or RFC 3339 with an offset (an exact instant). Durations are jiff
+  spans (`45m`, `1h30m`, `2d`).
+- **List window** (`calendar::window::Window`): `--from WHEN -d N` covers the N
+  zone-calendar days after WHEN, or with `--reverse` the N days before it;
+  `--range START..END` covers that span (a date-only END includes the whole day).
+  `--reverse` lists newest first (`$orderby=start/dateTime desc`). Recurring series
+  are expanded into occurrences by `calendarView`; pages of 100 are followed via
+  `@odata.nextLink` up to `-n`.
+- **New/edit times** (`calendar::schedule::plan`): a new event defaults to 30
+  minutes (all-day: 1 day); an edit that moves `--start` keeps the event's length;
+  all-day events take dates, and their `--end` date is inclusive (Graph's all-day
+  end is the exclusive next midnight). `--all-day`/`--timed` switch the kind.
+- **Attendees** (`commands/calendar/attendees.rs`): an email is used as-is; a name
+  goes through substrate people search + `pick_unique` (never first result).
+  Graph's PATCH replaces the whole `attendees` list, so `--add-*`/`--remove-attendee`
+  read the event, edit the list (status stripped), and send it back. Removal matches
+  the current attendees by email or exact name.
+- **Online meetings.** `--online` sets `isOnlineMeeting` + `teamsForBusiness`. Graph
+  ignores turning it off once on, so there is no `--no-online`. Graph requires the
+  join block ("meeting blob") in the body to survive body edits, so editing an
+  online meeting's description replaces only the organizer's text before the blob
+  (`calendar::blob::MeetingBody`: the top-level `<body>` child holding the first
+  join marker — the `____` rule, `meet_invite_block`, or a meetup-join link); with
+  no recognizable blob, `edit` refuses. `get` shows only the organizer's text in
+  non-`keep` output formats, with the join URL as its own field.
+- **Descriptions** use `--content` (`-` reads stdin; omitted = no description, unlike
+  `message new`) with `-I`/`-f` (§5.1); no mention tokens.
+- **Series.** `--series` on `get/edit/delete/rsvp` acts on the occurrence's
+  `seriesMasterId` (or the event itself if it is a series master). Creating
+  recurring events is not supported.
+- **Delete/RSVP.** `delete` = `DELETE /me/events/{id}` (cancels for attendees when
+  you organize); `delete --comment` = `POST …/cancel` (organizer only). `rsvp
+  accept|tentative|decline [--comment] [--no-send]` = `POST
+  …/accept|tentativelyAccept|decline` (an organizer gets HTTP 400).
 
 ## 6. Data & output
 
@@ -305,6 +368,10 @@ and unit-tested.
   - Blanket `impl DisplayOutput for Vec<T>`.
 - **Business logic never prints.** `commands/*` handlers return values; the dispatcher
   calls `render`. Future color/table modes extend `output.rs` only.
+- `output/calendar.rs`: a `CalendarEvent` renders as one summary line (times in the
+  event zone, organizer, location, online, your response) plus its id on the next
+  line; `EventDetail(CalendarEvent)` (transparent JSON) renders the full event with
+  attendees, join URL, and description; `CalendarAction` renders `delete`/`rsvp`.
 
 ## 7. Command dispatch (`commands.rs`)
 
@@ -324,9 +391,13 @@ and unit-tested.
 - `team list` / `team search <q>` → teams via CSA (`Vec<Team>`); `team join` still
   deferred (a write op; endpoint unverified)
 - `user search <q>` → people via substrate (`Vec<Person>`)
-- `calendar upcoming [-d days]` → upcoming Graph events (`Vec<CalendarEvent>`)
+- `calendar list (--from WHEN [-d days] | --range START..END) [-r] [-n]` /
+  `calendar upcoming [-d days] [-r] [-n]` (= `list --from now`) → `Vec<CalendarEvent>`;
+  `calendar get/new/edit <…>` → `EventDetail`; `calendar delete/rsvp` →
+  `CalendarAction`. All take the `calendar`-level global `--timezone` (§5.3).
 
-The bearer commands (`team`/`user`/`calendar`) take `(verb, json)` — no cookies — and
+The bearer commands (`team`/`user`/`calendar`) take `(verb, json)` (`calendar` also
+`timezone` + pandoc args) — no cookies — and
 build an `Authenticator` from the stored refresh token, erroring with
 `OAuthError::NotLoggedIn` ("run `xteams auth login`") if absent.
 
@@ -373,7 +444,7 @@ Features needing other audiences now obtain them via the device-code/FOCI path
 | Teams / channel roster | `team list` / `team search` | `teams.microsoft.com/api/csa/<region>` — `chatsvcagg.teams.microsoft.com` | ✅ |
 | Team join | `team join` | (CSA join endpoint) | ⏳ deferred — write op, endpoint unverified |
 | People search | `user search` | `substrate.office.com/search/api/v1/suggestions` — `substrate.office.com` | ✅ |
-| Calendar | `calendar upcoming` | `graph.microsoft.com/v1.0/me/calendarView` — `graph.microsoft.com` (`Calendars.ReadWrite`) | ✅ |
+| Calendar | `calendar list/upcoming/get/new/edit/delete/rsvp` | `graph.microsoft.com/v1.0/me/calendarView`, `/me/events` — `graph.microsoft.com` (`Calendars.ReadWrite`) | ✅ |
 
 Token / audience matrix:
 

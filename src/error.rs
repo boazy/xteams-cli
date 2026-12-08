@@ -203,3 +203,52 @@ pub enum ContentError {
     #[error("@{{{query}}} is ambiguous; use @{{<mri>|<name>}}. Candidates: {candidates}")]
     MentionAmbiguous { query: String, candidates: String },
 }
+
+/// Failures while interpreting calendar options (times, windows, event ids).
+#[derive(Debug, Error)]
+pub enum CalendarError {
+    #[error("unknown time zone '{0}' (use an IANA name such as Europe/London)")]
+    UnknownZone(String),
+
+    #[error("the system time zone has no IANA name; pass --timezone")]
+    NoSystemZone,
+
+    #[error(
+        "can't parse time '{0}' (use now, today, tomorrow, yesterday, YYYY-MM-DD, \
+         YYYY-MM-DD HH:MM, or RFC 3339 with an offset)"
+    )]
+    BadTime(String),
+
+    #[error("range '{0}' must look like START..END")]
+    BadRange(String),
+
+    #[error("--days must be at least 1")]
+    BadDays,
+
+    #[error("the time window must end after it starts")]
+    EmptyWindow,
+
+    #[error("timed events need a time of day, not just a date (or pass --all-day)")]
+    NeedsTime,
+
+    #[error("all-day events take dates (YYYY-MM-DD, today, …), not times")]
+    NeedsDate,
+
+    #[error("an all-day event's duration must be whole days")]
+    PartialDays,
+
+    #[error("--start is required")]
+    MissingStart,
+
+    #[error("the event must end after it starts")]
+    EndBeforeStart,
+
+    #[error("Graph returned an unreadable event time '{0}'")]
+    BadEventTime(String),
+
+    #[error("time arithmetic failed: {0}")]
+    Arithmetic(#[from] jiff::Error),
+
+    #[error("'{0}' is not a valid event id")]
+    BadEventId(String),
+}

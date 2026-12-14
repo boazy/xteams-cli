@@ -2593,6 +2593,7 @@ dependencies = [
  "htmd",
  "html2text",
  "jiff",
+ "libc",
  "pbkdf2",
  "pulldown-cmark",
  "reqwest",

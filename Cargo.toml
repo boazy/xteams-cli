@@ -38,6 +38,11 @@ jiff = "1.1.0"
 # Cookie decryption deps are platform-specific: macOS reads the Keychain key
 # (`security-framework`); Windows DPAPI-unwraps + AES-256-GCM (`windows-sys` +
 # `aes-gcm`). Other platforms pull neither (cookie extraction is unsupported).
+# `libc` (Unix only, already in the tree via tokio) backs the `kill(pid, 0)` liveness
+# check that reaps a `refresh.lock` left behind by a dead process.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [target.'cfg(target_os = "macos")'.dependencies]
 security-framework = "3.7.0"
 

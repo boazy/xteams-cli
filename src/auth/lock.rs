@@ -1,8 +1,9 @@
 //! Single-writer lock guarding every token-cache mutation. A refresh may rotate the
 //! FRT, and the read-modify-write of the JSON must not interleave across concurrent
 //! `xteams` processes. The lock is a sibling file created with `create_new`; a `Drop`
-//! guard removes only our own marker. A stale lock (>60s) prompts on stderr when
-//! interactive, else errors. `AuthInteraction` decides whether prompting is allowed.
+//! guard removes only our own marker. A lock whose recorded PID no longer exists is
+//! reaped at once; otherwise a stale lock (>60s) prompts on stderr when interactive,
+//! else errors. `AuthInteraction` decides whether prompting is allowed.
 
 use std::io::{IsTerminal as _, Write as _};
 use std::path::Path;
@@ -13,9 +14,12 @@ use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use tokio::time::sleep;
 
+use self::holder::Liveness;
 use super::jwt::now_unix;
 use super::token_cache_io;
 use crate::error::TokenStoreError;
+
+mod holder;
 
 const LOCK_FILE: &str = "refresh.lock";
 const POLL: Duration = Duration::from_millis(200);
@@ -51,8 +55,9 @@ pub struct CacheLock {
 }
 
 impl CacheLock {
-    /// Block until the cache lock is held by us. Polls every 200ms while another
-    /// process holds a fresh lock; a stale lock (>60s) prompts (when interactive) to
+    /// Block until the cache lock is held by us. Polls every 200ms while another live
+    /// process holds a fresh lock; a lock whose holder PID is gone is removed and
+    /// retried at once; a stale lock (>60s) prompts (when interactive) to
     /// delete-and-continue, otherwise returns `TokenStoreError::LockHeld`.
     pub async fn acquire(interaction: AuthInteraction) -> Result<Self, TokenStoreError> {
         let dir = token_cache_io::store_dir()?;
@@ -72,7 +77,7 @@ impl CacheLock {
                 }
                 Err(TryCreate::Held) => {
                     if handle_contention(&path, interaction)? {
-                        continue; // stale lock cleared — retry create immediately
+                        continue; // dead/stale lock cleared — retry create immediately
                     }
                     sleep(POLL).await;
                 }
@@ -115,17 +120,65 @@ fn try_create(path: &Path) -> Result<String, TryCreate> {
     }
 }
 
-/// Returns `Ok(true)` when a stale lock was removed (retry immediately), `Ok(false)`
-/// when the lock is fresh (caller should poll), or an error when stale and we may not
-/// (or were told not to) remove it.
+/// What to do about a lock held by someone else.
+#[derive(Debug, PartialEq, Eq)]
+enum Verdict {
+    /// The holder process is gone: remove its lock without asking.
+    Reap,
+    /// Fresh lock with a live (or unknown) holder: poll again.
+    Wait,
+    /// Old lock with a live (or unknown) holder: prompt or `LockHeld`.
+    Stale,
+}
+
+/// Pure contention policy: a dead holder is reaped regardless of age; otherwise the
+/// lock's age decides.
+fn assess(holder: Liveness, age_secs: i64) -> Verdict {
+    match holder {
+        Liveness::Dead => Verdict::Reap,
+        Liveness::Alive | Liveness::Unknown if age_secs < STALE_AFTER_SECS => Verdict::Wait,
+        Liveness::Alive | Liveness::Unknown => Verdict::Stale,
+    }
+}
+
+/// Returns `Ok(true)` when the lock was removed or vanished (retry immediately),
+/// `Ok(false)` when a live holder's lock is fresh (caller should poll), or an error
+/// when stale and we may not (or were told not to) remove it.
 fn handle_contention(path: &Path, interaction: AuthInteraction) -> Result<bool, TokenStoreError> {
-    let Some(started_at) = lock_started_at(path) else {
+    let content = std::fs::read_to_string(path).ok();
+    let info = content
+        .as_deref()
+        .and_then(|c| serde_json::from_str::<LockInfo>(c).ok());
+    // Unparseable content has no trustworthy PID: age-based handling only.
+    let holder = info
+        .as_ref()
+        .map_or(Liveness::Unknown, |i| holder::liveness(i.pid));
+    // Prefer the JSON `started_at`, falling back to the file mtime so an unparseable
+    // lock can still age out instead of deadlocking.
+    let Some(started_at) = info.map(|i| i.started_at).or_else(|| lock_mtime(path)) else {
         return Ok(true); // vanished between create attempt and stat — retry
     };
     let age = now_unix().saturating_sub(started_at);
-    if age < STALE_AFTER_SECS {
-        return Ok(false);
+    match assess(holder, age) {
+        Verdict::Reap => {
+            let seen = content.as_deref().unwrap_or_default();
+            holder::reap(path, seen).map_err(|e| TokenStoreError::Lock {
+                path: show(path),
+                detail: e.to_string(),
+            })?;
+            Ok(true)
+        }
+        Verdict::Wait => Ok(false),
+        Verdict::Stale => handle_stale(path, interaction, started_at, age),
     }
+}
+
+fn handle_stale(
+    path: &Path,
+    interaction: AuthInteraction,
+    started_at: i64,
+    age: i64,
+) -> Result<bool, TokenStoreError> {
     let since = format_unix(started_at);
     let age_text = humanize(age);
     if interaction.allow_prompt && prompt_delete(&show(path), &since, &age_text)? {
@@ -145,14 +198,7 @@ fn handle_contention(path: &Path, interaction: AuthInteraction) -> Result<bool, 
     })
 }
 
-/// The lock's start time, preferring its JSON `started_at`, falling back to the file
-/// mtime so an unparseable lock can still age out instead of deadlocking.
-fn lock_started_at(path: &Path) -> Option<i64> {
-    if let Ok(content) = std::fs::read_to_string(path)
-        && let Ok(info) = serde_json::from_str::<LockInfo>(&content)
-    {
-        return Some(info.started_at);
-    }
+fn lock_mtime(path: &Path) -> Option<i64> {
     let modified = std::fs::metadata(path).ok()?.modified().ok()?;
     let secs = modified
         .duration_since(std::time::UNIX_EPOCH)
@@ -229,5 +275,76 @@ mod tests {
     fn format_unix_is_rfc3339() {
         // 2021-01-01T00:00:00Z
         assert_eq!(format_unix(1_609_459_200), "2021-01-01T00:00:00Z");
+    }
+
+    #[test]
+    fn assess_reaps_dead_holder_regardless_of_age() {
+        assert_eq!(assess(Liveness::Dead, 0), Verdict::Reap);
+        assert_eq!(assess(Liveness::Dead, 3600), Verdict::Reap);
+        assert_eq!(assess(Liveness::Alive, 0), Verdict::Wait);
+        assert_eq!(assess(Liveness::Alive, STALE_AFTER_SECS), Verdict::Stale);
+        assert_eq!(assess(Liveness::Unknown, 0), Verdict::Wait);
+        assert_eq!(assess(Liveness::Unknown, STALE_AFTER_SECS), Verdict::Stale);
+    }
+
+    const NON_INTERACTIVE: AuthInteraction = AuthInteraction {
+        allow_prompt: false,
+    };
+
+    /// A `refresh.lock` in a fresh temp dir (never the real token store).
+    fn lock_in_temp_dir(content: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("xteams-lock-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(LOCK_FILE);
+        std::fs::write(&path, content).unwrap();
+        (dir, path)
+    }
+
+    fn info_json(pid: u32, started_at: i64) -> String {
+        serde_json::to_string(&LockInfo { pid, started_at }).unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dead_holder_lock_is_removed_without_prompt() {
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let pid = child.id();
+        child.wait().unwrap();
+        let (dir, path) = lock_in_temp_dir(&info_json(pid, now_unix()));
+        assert!(handle_contention(&path, NON_INTERACTIVE).unwrap());
+        assert!(!path.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn fresh_live_holder_lock_is_kept() {
+        let content = info_json(std::process::id(), now_unix());
+        let (dir, path) = lock_in_temp_dir(&content);
+        assert!(!handle_contention(&path, NON_INTERACTIVE).unwrap());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), content);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn stale_live_holder_non_interactive_is_lock_held() {
+        let content = info_json(std::process::id(), now_unix() - 2 * STALE_AFTER_SECS);
+        let (dir, path) = lock_in_temp_dir(&content);
+        let err = handle_contention(&path, NON_INTERACTIVE).unwrap_err();
+        assert!(matches!(err, TokenStoreError::LockHeld { .. }), "{err}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), content);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn unparseable_lock_keeps_age_based_behavior() {
+        let (dir, path) = lock_in_temp_dir("garbage");
+        assert!(!handle_contention(&path, NON_INTERACTIVE).unwrap());
+        let old = std::time::SystemTime::now() - Duration::from_secs(120);
+        let file = std::fs::File::options().write(true).open(&path).unwrap();
+        file.set_modified(old).unwrap();
+        let err = handle_contention(&path, NON_INTERACTIVE).unwrap_err();
+        assert!(matches!(err, TokenStoreError::LockHeld { .. }), "{err}");
+        assert!(path.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

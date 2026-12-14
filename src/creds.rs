@@ -31,6 +31,9 @@ mod unsupported;
 #[cfg(not(any(target_os = "macos", windows)))]
 use unsupported as imp;
 
+/// Whether this platform can read the desktop-cookie fallback at all (macOS/Windows).
+pub const COOKIE_EXTRACTION_SUPPORTED: bool = cfg!(any(target_os = "macos", windows));
+
 /// The two auth cookies the internal Teams APIs consume.
 #[derive(Debug, Clone)]
 pub struct TeamsCookies {

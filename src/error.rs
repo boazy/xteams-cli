@@ -3,7 +3,7 @@
 
 use thiserror::Error;
 
-use crate::auth::CachedCredential;
+use crate::auth::{CachedCredential, RefreshFailure};
 
 /// Failures while extracting credentials from the local Teams install.
 #[derive(Debug, Error)]
@@ -106,8 +106,12 @@ pub enum OAuthError {
     #[error("not signed in for this feature — run `xteams auth login` first")]
     NotLoggedIn,
 
-    #[error("your sign-in expired or was revoked — run `xteams auth login` to sign in again")]
-    SessionExpired,
+    /// The token endpoint refused to redeem the stored FRT for a resource. The FRT and
+    /// cache are kept (only `auth logout` deletes them); the message names the resource
+    /// and the AADSTS code, so it is clear which policy or condition fired. Boxed to keep
+    /// `Result<_, OAuthError>` small.
+    #[error("{0}")]
+    RefreshRejected(Box<RefreshFailure>),
 }
 
 /// Failures reading/writing the on-disk token cache and its refresh lock.

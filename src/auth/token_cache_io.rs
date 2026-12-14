@@ -35,25 +35,33 @@ pub fn store_dir() -> Result<PathBuf, TokenStoreError> {
 }
 
 pub fn store_file() -> Result<PathBuf, TokenStoreError> {
-    Ok(store_dir()?.join(STORE_FILE))
+    Ok(file_in(&store_dir()?))
+}
+
+/// The store file inside `dir` (tests pass a temp dir instead of the real store).
+pub fn file_in(dir: &Path) -> PathBuf {
+    dir.join(STORE_FILE)
 }
 
 /// Load the store; `Ok(None)` when the file does not exist. A corrupt file is a hard
 /// error (do not silently discard a possibly-valid FRT on a transient parse issue).
 pub fn load() -> Result<Option<TokenCache>, TokenStoreError> {
-    let path = store_file()?;
-    let bytes = match fs::read(&path) {
+    load_from(&store_file()?)
+}
+
+pub fn load_from(path: &Path) -> Result<Option<TokenCache>, TokenStoreError> {
+    let bytes = match fs::read(path) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => {
             return Err(TokenStoreError::Read {
-                path: show(&path),
+                path: show(path),
                 detail: e.to_string(),
             });
         }
     };
     let cache = serde_json::from_slice(&bytes).map_err(|e| TokenStoreError::Corrupt {
-        path: show(&path),
+        path: show(path),
         detail: e.to_string(),
     })?;
     Ok(Some(cache))
@@ -62,9 +70,12 @@ pub fn load() -> Result<Option<TokenCache>, TokenStoreError> {
 /// Atomically persist the store: ensure a `0700` dir, write a sibling temp at `0600`,
 /// fsync it, then rename over the target (rename is atomic on the same filesystem).
 pub fn save(cache: &TokenCache) -> Result<(), TokenStoreError> {
-    let dir = store_dir()?;
-    ensure_dir(&dir)?;
-    let path = dir.join(STORE_FILE);
+    save_in(&store_dir()?, cache)
+}
+
+pub fn save_in(dir: &Path, cache: &TokenCache) -> Result<(), TokenStoreError> {
+    ensure_dir(dir)?;
+    let path = file_in(dir);
     let json = serde_json::to_vec_pretty(cache).map_err(|e| TokenStoreError::Write {
         path: show(&path),
         detail: e.to_string(),
@@ -87,7 +98,8 @@ pub fn save(cache: &TokenCache) -> Result<(), TokenStoreError> {
     })
 }
 
-/// Delete the whole store (logout, or an FRT rejected as `invalid_grant`).
+/// Delete the whole store. Only `auth logout` calls this: a refused refresh never
+/// deletes the FRT (see `refresh.rs`); `auth login` overwrites the file instead.
 pub fn delete() -> Result<(), TokenStoreError> {
     let path = store_file()?;
     match fs::remove_file(&path) {

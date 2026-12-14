@@ -44,16 +44,17 @@ return typed values; a single renderer prints human text or JSON.
 | `src/creds.rs` | Cookie-extraction root: shared `TeamsCookies`, SQLite read + value post-processing; dispatches to a per-OS `imp`. |
 | `src/creds/macos.rs` | macOS (tested): Keychain secret → PBKDF2-HMAC-SHA1 → AES-128-CBC. |
 | `src/creds/windows.rs` | Windows (**untested**): `Local State` key → DPAPI unwrap → AES-256-GCM. |
-| `src/creds/unsupported.rs` | Other platforms: cookie extraction unavailable → `CredsError::UnsupportedPlatform` (use `xteams auth login`). |
-| `src/auth.rs` | Orchestration root: FRT-first `connect` (else cookie fallback); `build_client`; `SPACES_RESOURCE`; re-exports + `load/login_authenticator` helpers. |
+| `src/creds/unsupported.rs` | Other platforms: cookie extraction unavailable → `CredsError::UnsupportedPlatform` (use `xteams auth login`); `creds::COOKIE_EXTRACTION_SUPPORTED` is `false`. |
+| `src/auth.rs` | Orchestration root: FRT-first `connect` (else cookie fallback; `NotLoggedIn` when neither is possible); `build_client`; `SPACES_RESOURCE`; re-exports + `load/login_authenticator` helpers. |
 | `src/auth/session.rs` | `Session` (skypetoken + region + gtms + identity + credential tag); cookie `establish`; FRT `from_skype_session`; shared `authz` POST + response parsing. |
-| `src/auth/authenticator.rs` | `Authenticator`: FRT → per-audience bearer tokens + skype session, backed by the on-disk cache (lock-free reads; mutations under `CacheLock`); `invalidate_credential`; `logout`. |
-| `src/auth/token_cache.rs` | Pure cache model (`TokenCache`, `StoredAccessToken`, `StoredSkypeSession`) + validity/invalidation (unit-tested; no I/O, no clock). |
-| `src/auth/token_cache_io.rs` | Store path via `etcetera::choose_app_strategy` (XDG state dir — `~/.local/state/xteams/token-cache.json`, honoring `$XDG_STATE_HOME`; data dir on Windows), tolerant load, atomic `0600` save (temp+fsync+rename), delete. |
+| `src/auth/authenticator.rs` | `Authenticator`: FRT → per-audience bearer tokens + skype session, backed by the on-disk cache (lock-free reads; mutations under `CacheLock`); `last_refresh_error`; `invalidate_credential`; `logout`. |
+| `src/auth/refresh.rs` | Pure refresh-grant outcome handling: `classify_refresh` (status + body → grant or `RefreshFailure`), `apply_refresh` (store token / record refusal, never delete the FRT), `RefreshFailure` (persisted + its user-facing message) (unit-tested). |
+| `src/auth/token_cache.rs` | Pure cache model (`TokenCache`, `StoredAccessToken`, `StoredSkypeSession`, `last_refresh_error`) + validity/invalidation (unit-tested; no I/O, no clock). |
+| `src/auth/token_cache_io.rs` | Store path via `etcetera::choose_app_strategy` (XDG state dir — `~/.local/state/xteams/token-cache.json`, honoring `$XDG_STATE_HOME`; data dir on Windows), tolerant load, atomic `0600` save (temp+fsync+rename), delete; `load_from`/`save_in` take an explicit path/dir (tests use a temp dir). |
 | `src/auth/lock.rs` | `AuthInteraction` (may-prompt) + `CacheLock`: single-writer lock (`create_new`); stale (>60s) → stderr prompt or `LockHeld`; self-only `Drop` release. |
 | `src/auth/credential.rs` | `CachedCredential`/`SessionCredential` tags + `credential_to_invalidate` (scans the `eyre` chain for a rejected token). |
 | `src/auth/jwt.rs` | Pure JWT claim decoding: identity (upn/name/tid), audience/TTL, `jwt_expiry`, shared `now_unix` (unit-tested). |
-| `src/auth/oauth.rs` | Pure device-code/refresh logic: response parsing + poll-error classification (unit-tested). |
+| `src/auth/oauth.rs` | Pure device-code/refresh logic: response + AAD error-body parsing (`error`, `error_description`, `error_codes`, `suberror`, `correlation_id`) + poll-error classification (unit-tested). |
 | `src/auth/device_code.rs` | Interactive device-code sign-in loop (prompt on stderr; polls the token endpoint). |
 | `src/api.rs` | `ApiClient` (skypetoken chat) + shared `send_ok` non-2xx→error mapping. |
 | `src/api/chat.rs` | Chat-service (IC3) ops: conversations, messages, threads, post/edit/react. |
@@ -95,7 +96,9 @@ submodule chosen by `#[cfg]`:
 - **`creds/unsupported.rs`** — neither macOS nor Windows: every entry point returns
   `CredsError::UnsupportedPlatform`, so the crate still **builds** and `xteams auth
   login` (no cookies needed) works everywhere — only the cookie fallback is
-  unavailable.
+  unavailable. With no stored FRT and no `--cookies` path, `auth::connect` returns
+  `OAuthError::NotLoggedIn` ("run `xteams auth login`") here instead of attempting the
+  cookie path, so the error names the actual fix.
 
 **Cookies used** (both paths): `authtoken` (wraps the AAD bearer) and `skypetoken_asm`
 (Skype token).
@@ -150,9 +153,13 @@ service via `authz` — so once signed in, xteams needs **no cookies and no Team
 **Persistent token cache** (`auth/token_cache.rs` + `auth/token_cache_io.rs`) — a single
 JSON file in the XDG **state** dir via `etcetera` (`~/.local/state/xteams/token-cache.json`, honoring `$XDG_STATE_HOME`; the data dir on Windows), `0600`,
 holding the FRT, every per-audience access token (with absolute expiry), the derived skype
-session (skypetoken + region + `regionGtms` + expiry), and identity. A valid cached token
+session (skypetoken + region + `regionGtms` + expiry), identity, and `last_refresh_error`
+(the most recent refused FRT redemption: `at`, `resource`, `error`, `aadsts`, `suberror`,
+`correlation_id`, truncated `description` — never token material; `serde(default)`, so
+older cache files without it still load). A valid cached token
 is used directly with **no network and no FRT refresh**; the FRT is redeemed (and possibly
-rotated) only when a token is missing/expired. `xteams auth logout` deletes the file.
+rotated) only when a token is missing/expired. Only `xteams auth logout` deletes the file;
+`xteams auth login` overwrites it with a fresh one.
 
 - **`Authenticator`** (`auth/authenticator.rs`) is disk-backed. `token_for(resource)`:
   read cache lock-free → if valid, return; else acquire the cache lock, **reload +
@@ -172,8 +179,17 @@ rotated) only when a token is missing/expired. `xteams auth logout` deletes the 
   (any API) or `AuthError::AuthzUnauthorized` (authz on a cached spaces token), tagged with
   a `CachedCredential`. `commands::dispatch` wraps the run, scans the `eyre` chain
   (`credential_to_invalidate`), evicts exactly that entry under the lock, and asks the user
-  to re-run — the next run re-mints it. An `invalid_grant` on the FRT itself clears the
-  whole cache (sign in again).
+  to re-run — the next run re-mints it.
+- **Refresh refusals** (`auth/refresh.rs`) — any non-200 from the refresh grant
+  (`invalid_grant`, `interaction_required`, or anything else) is a *refusal*, never a
+  reason to delete state: AAD refuses per resource (consent, Conditional Access, MFA
+  step-up), so one refusal does not prove the FRT is dead. Under the same `CacheLock`,
+  `token_for` records it as `last_refresh_error` (keeping the FRT and every other entry)
+  and returns `OAuthError::RefreshRejected`, whose message names the resource, the OAuth
+  error, the AADSTS code (`error_codes[0]`, else parsed from the description), suberror,
+  correlation id, and the first line of `error_description` (≤300 chars), and tells the
+  user to run `xteams auth login` if re-sign-in is required. A later successful refresh
+  clears `last_refresh_error`. Network failures before a response are not recorded.
 - **Storage location:** the FRT is durable auth state, so it lives in the XDG **state**
   dir (via `etcetera::choose_app_strategy`), not a cache dir — deliberately, so a cache
   cleaner won't sign you out. Secure cross-platform storage (`keyring-core`) is a planned
@@ -378,7 +394,12 @@ are pure and unit-tested. `pick_unique` is shared with calendar attendee lookup.
 `main` (after splitting `--pandoc-*` from argv) → `commands::dispatch(cli)` → per-noun
 `dispatch(verb, cookies, json)`; `message`/`thread` also receive the pandoc passthrough args:
 
-- `auth` → `AuthStatus`
+- `auth status` → `AuthStatus`: the session's skypetoken, then (when an FRT is stored)
+  the FRT line and one line per device-code audience (chatsvcagg, substrate, graph) —
+  the minted token, or `FAILED: refresh rejected: <error> (AADSTS<code>)` for an audience
+  whose refresh was refused (`TokenInfo.error`; the others are still minted) — plus the
+  cache's `last_refresh_error` (full reason + time) when present. `-j` emits the same as
+  JSON (`tokens[].error`, `last_refresh_error`).
 - `chat list` → `Vec<Conversation>` (channels excluded via `is_channel`)
 - `channel list [team]` / `channel search <q>` → channels derived from the
   conversation list, filtered by case-insensitive substring on topic/id
@@ -549,8 +570,9 @@ signed-in account. Test write operations against the private self-notes space
   deleting that file) resets to a clean state, and the cookie fallback needs a signed-in
   New Teams.
 - Routing/lock logic is testable offline without live creds: point `$XDG_STATE_HOME` at a
-  temp dir with a `token-cache.json` (a bogus FRT exercises the FRT-first path and
-  `invalid_grant` cleanup; a pre-seeded stale `refresh.lock` + `-j` exercises `LockHeld`).
+  temp dir with a `token-cache.json` (a bogus FRT exercises the FRT-first path and the
+  recorded `invalid_grant` refusal — the file and FRT stay; a pre-seeded stale
+  `refresh.lock` + `-j` exercises `LockHeld`).
 
 ## 13. Release automation
 

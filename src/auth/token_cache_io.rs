@@ -6,16 +6,13 @@
 //! rules live in `token_cache`; mutation is serialized by `lock::CacheLock`.
 
 use std::fs;
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
-
-#[cfg(unix)]
-use std::os::unix::fs::OpenOptionsExt as _;
 
 use etcetera::app_strategy::{AppStrategy, AppStrategyArgs, choose_app_strategy};
 
 use super::token_cache::TokenCache;
 use crate::error::TokenStoreError;
+use crate::private_file;
 
 const STORE_FILE: &str = "token-cache.json";
 
@@ -67,8 +64,8 @@ pub fn load_from(path: &Path) -> Result<Option<TokenCache>, TokenStoreError> {
     Ok(Some(cache))
 }
 
-/// Atomically persist the store: ensure a `0700` dir, write a sibling temp at `0600`,
-/// fsync it, then rename over the target (rename is atomic on the same filesystem).
+/// Atomically persist the store: ensure a `0700` dir, then write the file at `0600` via
+/// `private_file::write_atomic` (sibling temp + fsync + rename).
 pub fn save(cache: &TokenCache) -> Result<(), TokenStoreError> {
     save_in(&store_dir()?, cache)
 }
@@ -80,21 +77,9 @@ pub fn save_in(dir: &Path, cache: &TokenCache) -> Result<(), TokenStoreError> {
         path: show(&path),
         detail: e.to_string(),
     })?;
-
-    let tmp = dir.join(format!(".{STORE_FILE}.{}.tmp", uuid::Uuid::new_v4()));
-    if let Err(detail) = write_private(&tmp, &json) {
-        let _ = fs::remove_file(&tmp);
-        return Err(TokenStoreError::Write {
-            path: show(&tmp),
-            detail,
-        });
-    }
-    fs::rename(&tmp, &path).map_err(|e| {
-        let _ = fs::remove_file(&tmp);
-        TokenStoreError::Write {
-            path: show(&path),
-            detail: e.to_string(),
-        }
+    private_file::write_atomic(&path, &json).map_err(|e| TokenStoreError::Write {
+        path: show(&path),
+        detail: e.to_string(),
     })
 }
 
@@ -128,29 +113,6 @@ fn ensure_dir(dir: &Path) -> Result<(), TokenStoreError> {
         })?;
     }
     Ok(())
-}
-
-#[cfg(unix)]
-fn write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(path)
-        .map_err(|e| e.to_string())?;
-    file.write_all(bytes).map_err(|e| e.to_string())?;
-    file.sync_all().map_err(|e| e.to_string())
-}
-
-#[cfg(not(unix))]
-fn write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
-        .map_err(|e| e.to_string())?;
-    file.write_all(bytes).map_err(|e| e.to_string())?;
-    file.sync_all().map_err(|e| e.to_string())
 }
 
 fn show(path: &Path) -> String {

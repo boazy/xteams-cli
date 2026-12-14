@@ -1,5 +1,6 @@
 //! File I/O for the m365 CLI credential store. Owns the on-disk paths and writes,
 //! mapping failures to `SeedError`; business logic elsewhere never touches the disk.
+//! The files hold access/refresh tokens, so on Unix they are written owner-only (`0600`).
 
 use std::path::{Path, PathBuf};
 
@@ -81,6 +82,17 @@ fn merge_sections(cache: &mut serde_json::Value, additions: &serde_json::Value) 
     }
 }
 
+/// On Unix, write atomically at `0600` (temp + fsync + rename), which also tightens a
+/// pre-existing, looser file because the rename replaces it.
+#[cfg(unix)]
+fn write_file(path: &Path, contents: &str) -> Result<(), SeedError> {
+    crate::private_file::write_atomic(path, contents.as_bytes()).map_err(|e| SeedError::Write {
+        path: path.display().to_string(),
+        detail: e.to_string(),
+    })
+}
+
+#[cfg(not(unix))]
 fn write_file(path: &Path, contents: &str) -> Result<(), SeedError> {
     std::fs::write(path, contents).map_err(|e| SeedError::Write {
         path: path.display().to_string(),
@@ -202,6 +214,45 @@ mod tests {
         let v: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(base.join(MSAL_FILE)).unwrap()).unwrap();
         assert_eq!(v["RefreshToken"]["k"]["secret"], serde_json::json!("s"));
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[cfg(unix)]
+    fn mode(path: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn new_seed_files_are_owner_only() {
+        let base = temp_base();
+        let conn = connection::build_connection("tok", "exp", None, "o", "t", "app", "common");
+        write_connection_in(&base, &conn).unwrap();
+        write_msal_cache_in(&base, &serde_json::json!({ "RefreshToken": {} })).unwrap();
+        for file in [CONNECTION_FILE, ALL_CONNECTIONS_FILE, MSAL_FILE] {
+            assert_eq!(mode(&base.join(file)), 0o600, "{file}");
+        }
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reseeding_tightens_existing_0644_files() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let base = temp_base();
+        for file in [CONNECTION_FILE, ALL_CONNECTIONS_FILE, MSAL_FILE] {
+            let path = base.join(file);
+            std::fs::write(&path, "{}").unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+            assert_eq!(mode(&path), 0o644);
+        }
+        let conn = connection::build_connection("tok", "exp", None, "o", "t", "app", "common");
+        write_connection_in(&base, &conn).unwrap();
+        write_msal_cache_in(&base, &serde_json::json!({ "RefreshToken": {} })).unwrap();
+        for file in [CONNECTION_FILE, ALL_CONNECTIONS_FILE, MSAL_FILE] {
+            assert_eq!(mode(&base.join(file)), 0o600, "{file}");
+        }
         std::fs::remove_dir_all(&base).ok();
     }
 }

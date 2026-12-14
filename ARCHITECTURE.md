@@ -50,7 +50,8 @@ return typed values; a single renderer prints human text or JSON.
 | `src/auth/authenticator.rs` | `Authenticator`: FRT → per-audience bearer tokens + skype session, backed by the on-disk cache (lock-free reads; mutations under `CacheLock`); `last_refresh_error`; `invalidate_credential`; `logout`. |
 | `src/auth/refresh.rs` | Pure refresh-grant outcome handling: `classify_refresh` (status + body → grant or `RefreshFailure`), `apply_refresh` (store token / record refusal, never delete the FRT), `RefreshFailure` (persisted + its user-facing message) (unit-tested). |
 | `src/auth/token_cache.rs` | Pure cache model (`TokenCache`, `StoredAccessToken`, `StoredSkypeSession`, `last_refresh_error`) + validity/invalidation (unit-tested; no I/O, no clock). |
-| `src/auth/token_cache_io.rs` | Store path via `etcetera::choose_app_strategy` (XDG state dir — `~/.local/state/xteams/token-cache.json`, honoring `$XDG_STATE_HOME`; data dir on Windows), tolerant load, atomic `0600` save (temp+fsync+rename), delete; `load_from`/`save_in` take an explicit path/dir (tests use a temp dir). |
+| `src/auth/token_cache_io.rs` | Store path via `etcetera::choose_app_strategy` (XDG state dir — `~/.local/state/xteams/token-cache.json`, honoring `$XDG_STATE_HOME`; data dir on Windows), tolerant load, atomic `0600` save (`0700` dir + `private_file::write_atomic`), delete; `load_from`/`save_in` take an explicit path/dir (tests use a temp dir). |
+| `src/private_file.rs` | `write_atomic`: owner-only atomic write for credential files — sibling temp (`0600` on Unix, `create_new`) + fsync + rename over the target, so an existing looser file is replaced, not reused. Shared by the token store and `seed/store.rs`. |
 | `src/auth/lock.rs` | `AuthInteraction` (may-prompt) + `CacheLock`: single-writer lock (`create_new`); dead holder PID → reaped at once; otherwise stale (>60s) → stderr prompt or `LockHeld`; pure `assess` policy (unit-tested); self-only `Drop` release. |
 | `src/auth/lock/holder.rs` | Lock-holder `liveness(pid)` (Unix `kill(pid, 0)`: `ESRCH` dead, `EPERM` alive; `Unknown` elsewhere) + `reap` (rename-then-verify removal of a dead holder's lock) (unit-tested). |
 | `src/auth/credential.rs` | `CachedCredential`/`SessionCredential` tags + `credential_to_invalidate` (scans the `eyre` chain for a rejected token). |
@@ -65,7 +66,7 @@ return typed values; a single renderer prints human text or JSON.
 | `src/seed.rs` | `auth seed <target>`: mint a Graph token + identity, orchestrate the writers (`TokenType` = refresh/access). |
 | `src/seed/connection.rs` | Pure builders for the m365 CLI `connection.json` (+ all-connections upsert); unit-tested. |
 | `src/seed/msal_cache.rs` | Pure MSAL-cache key derivation + `build_cache` (family RT for silent renewal); unit-tested. |
-| `src/seed/store.rs` | m365 store file I/O — connection + MSAL-cache writes/merge (home-dir paths) → `SeedError`. |
+| `src/seed/store.rs` | m365 store file I/O — connection + MSAL-cache writes/merge (home-dir paths) → `SeedError`. Unix: atomic `0600` writes via `private_file::write_atomic`; Windows: plain `fs::write`. |
 | `src/model.rs` | serde response types + result/status types; re-exports `model/calendar.rs`. |
 | `src/model/calendar.rs` | Graph event types (`EventId` newtype, `CalendarEvent`, `Attendee`, …), write bodies (`EventWrite`, `RsvpWrite`), `CalendarAction`. |
 | `src/output.rs` | `DisplayOutput` trait, `render(value, json)`, list/message formatting. |
@@ -534,6 +535,13 @@ Modules: `src/seed.rs` (orchestrator + token mint/identity + `TokenType` branch)
 `src/seed/connection.rs` (pure `connection.json` builders), `src/seed/msal_cache.rs`
 (pure MSAL-cache key derivation + `build_cache`), `src/seed/store.rs` (home-dir paths +
 connection and MSAL-cache writes/merge → `SeedError`). All pure builders are unit-tested.
+
+The three m365 files hold an access token (and, in `msal.json`, the FOCI refresh token),
+so on Unix `store.rs` writes them through `private_file::write_atomic`: a sibling temp
+file created `0600`, fsynced, then renamed over the target. Because the rename replaces
+the file, re-seeding also tightens a pre-existing `0644` file to `0600`; files already on
+disk keep their old mode until the next `auth seed m365`. A symlinked target is replaced
+by a regular file rather than written through. Windows keeps a plain `fs::write`.
 
 ## 11. Windows (`creds/windows.rs`) — implemented, **untested**
 

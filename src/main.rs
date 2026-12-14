@@ -12,6 +12,7 @@ mod error;
 mod link;
 mod model;
 mod output;
+mod private_file;
 mod seed;
 
 use clap::Parser;

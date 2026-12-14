@@ -1,7 +1,7 @@
 //! Pure OAuth 2.0 device-code + refresh-grant decision logic: response parsing and
 //! poll-error classification. No I/O lives here — the network calls are in
-//! `device_code.rs` and the refresh grant in `authenticator.rs`; this is the testable
-//! core consumed by both.
+//! `device_code.rs` and the refresh grant in `authenticator.rs` (its outcome handling
+//! is in `refresh.rs`); this is the testable core consumed by both.
 
 use serde::Deserialize;
 
@@ -46,11 +46,20 @@ pub struct TokenResponse {
     pub expires_in: Option<i64>,
 }
 
+/// An AAD token-endpoint error body. Every field but `error` is optional on the wire.
 #[derive(Debug, Deserialize)]
-struct OAuthErrorBody {
-    error: String,
+pub struct OAuthErrorBody {
+    pub error: String,
     #[serde(default)]
-    error_description: Option<String>,
+    pub error_description: Option<String>,
+    /// Numeric `AADSTS` codes (e.g. `[70043]`), most specific first.
+    #[serde(default)]
+    pub error_codes: Vec<u32>,
+    /// Finer-grained reason, e.g. `bad_token`, `consent_required`, `basic_action`.
+    #[serde(default)]
+    pub suberror: Option<String>,
+    #[serde(default)]
+    pub correlation_id: Option<String>,
 }
 
 /// Next action after one device-code token poll.
@@ -101,11 +110,9 @@ pub fn parse_token(body: &[u8]) -> Result<TokenResponse, OAuthError> {
     serde_json::from_slice(body).map_err(|_| OAuthError::MissingField("access_token"))
 }
 
-/// The AAD `error` code from a non-200 token response, if the body is parseable.
-pub fn error_code(body: &[u8]) -> Option<String> {
-    serde_json::from_slice::<OAuthErrorBody>(body)
-        .ok()
-        .map(|body| body.error)
+/// The AAD error body of a non-200 token response, if the body is parseable.
+pub fn parse_error_body(body: &[u8]) -> Option<OAuthErrorBody> {
+    serde_json::from_slice(body).ok()
 }
 
 #[cfg(test)]
@@ -179,9 +186,21 @@ mod tests {
     }
 
     #[test]
-    fn error_code_extracts_aad_error_and_ignores_non_json() {
-        let body = br#"{"error":"invalid_grant","error_description":"token expired"}"#;
-        assert_eq!(error_code(body).as_deref(), Some("invalid_grant"));
-        assert_eq!(error_code(b"<html>500</html>"), None);
+    fn parse_error_body_reads_aad_fields_and_ignores_non_json() {
+        let body = br#"{"error":"invalid_grant","error_description":"AADSTS70043: expired","error_codes":[70043],"timestamp":"2026-01-01 00:00:00Z","trace_id":"t","correlation_id":"c-1","suberror":"bad_token"}"#;
+        let parsed = parse_error_body(body).unwrap();
+        assert_eq!(parsed.error, "invalid_grant");
+        assert_eq!(
+            parsed.error_description.as_deref(),
+            Some("AADSTS70043: expired")
+        );
+        assert_eq!(parsed.error_codes, vec![70043]);
+        assert_eq!(parsed.suberror.as_deref(), Some("bad_token"));
+        assert_eq!(parsed.correlation_id.as_deref(), Some("c-1"));
+
+        let minimal = parse_error_body(br#"{"error":"invalid_grant"}"#).unwrap();
+        assert!(minimal.error_codes.is_empty());
+        assert!(minimal.suberror.is_none() && minimal.correlation_id.is_none());
+        assert!(parse_error_body(b"<html>500</html>").is_none());
     }
 }

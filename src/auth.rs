@@ -7,6 +7,7 @@ use std::path::Path;
 use eyre::Result;
 
 use crate::creds;
+use crate::error::OAuthError;
 
 mod authenticator;
 mod credential;
@@ -14,6 +15,7 @@ mod device_code;
 mod jwt;
 mod lock;
 mod oauth;
+mod refresh;
 mod session;
 mod token_cache;
 mod token_cache_io;
@@ -23,6 +25,7 @@ pub use credential::{CachedCredential, SessionCredential, credential_to_invalida
 pub use jwt::{graph_identity, jwt_audience_and_ttl};
 pub use lock::AuthInteraction;
 pub use oauth::FOCI_CLIENT;
+pub use refresh::RefreshFailure;
 pub use session::Session;
 
 /// The `api.spaces.skype.com` audience: the AAD token authz accepts to mint a
@@ -33,7 +36,9 @@ const DEFAULT_TENANT: &str = "organizations";
 const USER_AGENT: &str = "xteams-cli/0.1 (Teams-compatible)";
 
 /// Establish a session: FRT-first when signed in (no cookies or Teams app needed),
-/// else the desktop-cookie path (silent, but limited to the chat service).
+/// else the desktop-cookie path (silent, but limited to the chat service). Without an
+/// FRT, on a platform with no cookie extraction and no `--cookies` path, the only fix is
+/// to sign in, so that is the error (`NotLoggedIn`).
 pub async fn connect(
     cookies: Option<&Path>,
     interaction: AuthInteraction,
@@ -46,6 +51,7 @@ pub async fn connect(
     }
     let path = match cookies {
         Some(p) => p.to_path_buf(),
+        None if !creds::COOKIE_EXTRACTION_SUPPORTED => return Err(OAuthError::NotLoggedIn.into()),
         None => creds::default_cookies_path()?,
     };
     let cookies = creds::load_cookies(&path)?;

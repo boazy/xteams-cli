@@ -1,6 +1,7 @@
 //! Pure model of the on-disk token cache: the FRT, per-audience access tokens, the
-//! derived skype session, and identity — each with an absolute expiry. No I/O and no
-//! clock here (callers pass `now`), so validity/invalidation logic is unit-testable.
+//! derived skype session, identity, and the last refused refresh — tokens each with an
+//! absolute expiry. No I/O and no clock here (callers pass `now`), so validity and
+//! invalidation logic is unit-testable.
 //! Disk read/write lives in `token_cache_io`; the clock is `jwt::now_unix`.
 
 use std::collections::BTreeMap;
@@ -9,6 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use super::credential::CachedCredential;
 use super::jwt::Identity;
+use super::refresh::RefreshFailure;
 
 /// Everything persisted between `xteams` invocations so a valid cache needs no network.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -23,6 +25,10 @@ pub struct TokenCache {
     /// The skype session (skypetoken + region + gtms) derived via spaces→authz.
     #[serde(default)]
     pub skype: Option<StoredSkypeSession>,
+    /// The last refused FRT redemption (cleared by the next successful one). Absent in
+    /// caches written before this field existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_refresh_error: Option<RefreshFailure>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -176,5 +182,27 @@ mod tests {
             back.valid_access_token("https://graph.microsoft.com", 0, 0),
             Some("graph-tok")
         );
+    }
+
+    #[test]
+    fn loads_caches_without_last_refresh_error_and_round_trips_it() {
+        let old = r#"{"refresh_token":"frt-old","identity":{},"access_tokens":{},"skype":null}"#;
+        let back: TokenCache = serde_json::from_str(old).expect("pre-field cache loads");
+        assert_eq!(back.refresh_token, "frt-old");
+        assert!(back.last_refresh_error.is_none());
+
+        let mut c = cache();
+        c.last_refresh_error = Some(RefreshFailure {
+            at: 7,
+            resource: "https://graph.microsoft.com".to_owned(),
+            error: "invalid_grant".to_owned(),
+            aadsts: Some(70043),
+            suberror: None,
+            correlation_id: Some("c-1".to_owned()),
+            description: "expired".to_owned(),
+        });
+        let json = serde_json::to_string(&c).expect("serialize");
+        let back: TokenCache = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(back.last_refresh_error, c.last_refresh_error);
     }
 }

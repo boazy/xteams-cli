@@ -206,6 +206,12 @@ impl DisplayOutput for AuthStatus {
         for token in &self.tokens {
             lines.push(format!("  {}", token.display_output()));
         }
+        if let Some(failure) = &self.last_refresh_error {
+            let at = jiff::Timestamp::from_second(failure.at)
+                .map_or_else(|_| format!("unix:{}", failure.at), |ts| ts.to_string());
+            lines.push(format!("Last refresh failure ({at}):"));
+            lines.push(format!("  {failure}"));
+        }
         lines.join("\n")
     }
 }
@@ -213,6 +219,9 @@ impl DisplayOutput for AuthStatus {
 impl DisplayOutput for TokenInfo {
     fn display_output(&self) -> String {
         let aud = self.audience.as_deref().unwrap_or("-");
+        if let Some(error) = &self.error {
+            return format!("{:16} aud={aud}  FAILED: {error}", self.name);
+        }
         let ttl = self
             .expires_in_min
             .map_or_else(|| "n/a".to_owned(), |min| format!("{min} min"));

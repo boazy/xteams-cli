@@ -258,6 +258,12 @@ device-code sign-in you complete in your browser — and `xteams` caches a FOCI
 state dir, owner-only `0600`), then mints the per-audience tokens on demand
 (silent for ~90 days). `xteams auth logout` forgets it.
 
+If Microsoft refuses to renew a token (for example a Conditional Access
+sign-in-frequency or MFA policy), `xteams` keeps the stored sign-in and reports
+the refusal with its `AADSTS` code; `xteams auth status` lists which audiences
+failed and the last refusal. Run `xteams auth login` again if the refusal
+persists or the AADSTS code calls for re-authentication.
+
 Once signed in, that refresh token also drives the **chat** commands (it can
 mint the skypetoken itself), so a logged-in `xteams` needs **no cookies and no
 running Teams app** — handy where Teams isn't installed. Without login, `xteams`

@@ -5,6 +5,8 @@ mod calendar;
 pub use calendar::*;
 use serde::{Deserialize, Serialize};
 
+use crate::auth::RefreshFailure;
+
 #[derive(Debug, Deserialize)]
 pub struct ConversationsResponse {
     #[serde(default)]
@@ -101,8 +103,12 @@ pub struct AuthStatus {
     pub chat_service: String,
     pub services: usize,
     pub tokens: Vec<TokenInfo>,
+    /// The last refused FRT redemption recorded in the token cache (FRT path only).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_refresh_error: Option<RefreshFailure>,
 }
 
+/// One token line of `auth status`: a minted token, or why minting it failed.
 #[derive(Debug, Serialize)]
 pub struct TokenInfo {
     pub name: String,
@@ -112,6 +118,9 @@ pub struct TokenInfo {
     pub expires_in_min: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub value: Option<String>,
+    /// Short failure reason (e.g. `refresh rejected: invalid_grant (AADSTS70043)`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Serialize)]

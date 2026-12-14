@@ -1,22 +1,22 @@
 //! FRT-backed token provider over the on-disk cache. Reads the cache lock-free on the
 //! all-valid fast path; every mutation (refresh rotation, access-token/skype-session
-//! save, invalidation) runs under `CacheLock` with a reload+double-check so concurrent
-//! `xteams` runs never clobber a rotated FRT or resurrect a stale token.
+//! save, refusal record, invalidation) runs under `CacheLock` with a reload+double-check
+//! so concurrent `xteams` runs never clobber a rotated FRT or resurrect a stale token.
 
 use eyre::Result;
 use reqwest::{Client, Method, RequestBuilder};
 
 use super::credential::CachedCredential;
-use super::jwt::{Identity, identity_from_jwt, jwt_expiry, now_unix};
+use super::jwt::{Identity, jwt_expiry, now_unix};
 use super::lock::{AuthInteraction, CacheLock};
 use super::oauth::{self, FOCI_CLIENT};
+use super::refresh::{self, RefreshFailure, RefreshOutcome};
 use super::session::{self, AuthzResponse};
 use super::token_cache::{StoredSkypeSession, TokenCache};
 use super::{SPACES_RESOURCE, token_cache_io};
 use crate::error::{AuthError, OAuthError};
 
 const EXPIRY_SKEW_SECS: i64 = 60;
-const DEFAULT_TTL_SECS: i64 = 3600;
 const FALLBACK_SKYPE_TTL_SECS: i64 = 45 * 60;
 
 /// Per-audience bearer tokens (and the skype session) backed by one stored FRT.
@@ -91,11 +91,18 @@ impl Authenticator {
             .unwrap_or_default())
     }
 
+    /// The last refused FRT redemption recorded in the cache, if any.
+    pub fn last_refresh_error(&self) -> Result<Option<RefreshFailure>> {
+        Ok(token_cache_io::load()?.and_then(|c| c.last_refresh_error))
+    }
+
     pub async fn region(&self) -> Result<String> {
         Ok(self.skype_session().await?.region)
     }
 
-    /// A per-audience access token: cached if valid, else minted under the lock.
+    /// A per-audience access token: cached if valid, else minted under the lock. A
+    /// refused redemption is recorded in the cache (FRT kept) and returned as
+    /// `OAuthError::RefreshRejected`; a success clears the recorded refusal.
     pub async fn token_for(&self, resource: &str) -> Result<String> {
         let now = now_unix();
         if let Some(cache) = token_cache_io::load()?
@@ -109,19 +116,13 @@ impl Authenticator {
         if let Some(token) = cache.valid_access_token(resource, now, EXPIRY_SKEW_SECS) {
             return Ok(token.to_owned());
         }
-        let refresh = cache.refresh_token.clone();
-        if refresh.is_empty() {
+        if cache.refresh_token.is_empty() {
             return Err(OAuthError::NotLoggedIn.into());
         }
-        let response = self.redeem(&refresh, resource).await?;
-        if let Some(rotated) = response.refresh_token.clone() {
-            cache.set_refresh_token(rotated);
-        }
-        let expires_at = now_unix() + response.expires_in.unwrap_or(DEFAULT_TTL_SECS);
-        cache.set_access_token(resource, response.access_token.clone(), expires_at);
-        set_identity_if_empty(&mut cache, &response.access_token);
+        let outcome = self.redeem(&cache.refresh_token, resource).await?;
+        let minted = refresh::apply_refresh(&mut cache, resource, outcome, now_unix());
         token_cache_io::save(&cache)?;
-        Ok(response.access_token)
+        Ok(minted?)
     }
 
     /// The skype session for the chat service: cached if valid, else derived from a
@@ -160,35 +161,23 @@ impl Authenticator {
         Ok(stored)
     }
 
-    async fn redeem(&self, refresh: &str, resource: &str) -> Result<oauth::TokenResponse> {
+    /// One refresh-grant round trip, classified (no cache side effects here).
+    async fn redeem(&self, frt: &str, resource: &str) -> Result<RefreshOutcome> {
         let resp = self
             .http
             .post(oauth::token_url(&self.tenant))
             .form(&[
                 ("grant_type", "refresh_token"),
                 ("client_id", FOCI_CLIENT),
-                ("refresh_token", refresh),
+                ("refresh_token", frt),
                 ("scope", oauth::scope_for(resource).as_str()),
             ])
             .send()
             .await?;
         let status = resp.status().as_u16();
         let body = resp.bytes().await?;
-        if status != 200 {
-            let code = oauth::error_code(&body);
-            if code.as_deref() == Some("invalid_grant") {
-                // The FRT is dead: clear the whole cache so the next run signs in clean.
-                token_cache_io::delete()?;
-                return Err(OAuthError::SessionExpired.into());
-            }
-            return Err(OAuthError::TokenEndpoint {
-                status,
-                error: code.unwrap_or_else(|| "refresh_grant_failed".to_owned()),
-                description: String::from_utf8_lossy(&body).chars().take(200).collect(),
-            }
-            .into());
-        }
-        Ok(oauth::parse_token(&body)?)
+        let outcome = refresh::classify_refresh(status, &body, resource, now_unix())?;
+        Ok(outcome)
     }
 }
 
@@ -221,16 +210,6 @@ fn skype_expiry(skype_token: &str, spaces_token: &str, now: i64) -> i64 {
     }
 }
 
-fn set_identity_if_empty(cache: &mut TokenCache, token: &str) {
-    let id = &cache.identity;
-    if id.upn.is_none() && id.name.is_none() && id.tenant.is_none() {
-        let decoded = identity_from_jwt(token);
-        if decoded.upn.is_some() || decoded.name.is_some() || decoded.tenant.is_some() {
-            cache.identity = decoded;
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -253,26 +232,5 @@ mod tests {
             skype_expiry("opaque", "opaque", 100),
             100 + FALLBACK_SKYPE_TTL_SECS
         );
-    }
-
-    #[test]
-    fn set_identity_only_fills_when_empty() {
-        use base64::Engine as _;
-        let claims = serde_json::json!({ "upn": "u@c.com", "tid": "t" }).to_string();
-        let body = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(claims);
-        let token = format!("ey.{body}.sig");
-
-        let mut cache = TokenCache::new("frt".to_owned());
-        set_identity_if_empty(&mut cache, &token);
-        assert_eq!(cache.identity.upn.as_deref(), Some("u@c.com"));
-
-        // A second, different token must not overwrite an already-populated identity.
-        let other = serde_json::json!({ "upn": "other@c.com" }).to_string();
-        let other = format!(
-            "ey.{}.sig",
-            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(other)
-        );
-        set_identity_if_empty(&mut cache, &other);
-        assert_eq!(cache.identity.upn.as_deref(), Some("u@c.com"));
     }
 }

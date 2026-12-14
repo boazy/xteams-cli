@@ -51,7 +51,8 @@ return typed values; a single renderer prints human text or JSON.
 | `src/auth/refresh.rs` | Pure refresh-grant outcome handling: `classify_refresh` (status + body → grant or `RefreshFailure`), `apply_refresh` (store token / record refusal, never delete the FRT), `RefreshFailure` (persisted + its user-facing message) (unit-tested). |
 | `src/auth/token_cache.rs` | Pure cache model (`TokenCache`, `StoredAccessToken`, `StoredSkypeSession`, `last_refresh_error`) + validity/invalidation (unit-tested; no I/O, no clock). |
 | `src/auth/token_cache_io.rs` | Store path via `etcetera::choose_app_strategy` (XDG state dir — `~/.local/state/xteams/token-cache.json`, honoring `$XDG_STATE_HOME`; data dir on Windows), tolerant load, atomic `0600` save (temp+fsync+rename), delete; `load_from`/`save_in` take an explicit path/dir (tests use a temp dir). |
-| `src/auth/lock.rs` | `AuthInteraction` (may-prompt) + `CacheLock`: single-writer lock (`create_new`); stale (>60s) → stderr prompt or `LockHeld`; self-only `Drop` release. |
+| `src/auth/lock.rs` | `AuthInteraction` (may-prompt) + `CacheLock`: single-writer lock (`create_new`); dead holder PID → reaped at once; otherwise stale (>60s) → stderr prompt or `LockHeld`; pure `assess` policy (unit-tested); self-only `Drop` release. |
+| `src/auth/lock/holder.rs` | Lock-holder `liveness(pid)` (Unix `kill(pid, 0)`: `ESRCH` dead, `EPERM` alive; `Unknown` elsewhere) + `reap` (rename-then-verify removal of a dead holder's lock) (unit-tested). |
 | `src/auth/credential.rs` | `CachedCredential`/`SessionCredential` tags + `credential_to_invalidate` (scans the `eyre` chain for a rejected token). |
 | `src/auth/jwt.rs` | Pure JWT claim decoding: identity (upn/name/tid), audience/TTL, `jwt_expiry`, shared `now_unix` (unit-tested). |
 | `src/auth/oauth.rs` | Pure device-code/refresh logic: response + AAD error-body parsing (`error`, `error_description`, `error_codes`, `suberror`, `correlation_id`) + poll-error classification (unit-tested). |
@@ -170,9 +171,17 @@ rotated) only when a token is missing/expired. Only `xteams auth logout` deletes
   a 45-min fallback. `region()` reuses it. Tenant defaults to `organizations`.
 - **Concurrency (`auth/lock.rs`)** — every cache *mutation* runs under `CacheLock`, a
   `refresh.lock` file created with `create_new` (contents `{pid, started_at}`). A contender
-  polls (~200ms); a **stale** lock (>60s) prompts on stderr to delete-and-continue when
-  interactive (TTY & not `-j`), else returns `TokenStoreError::LockHeld`. `Drop` removes the
-  lock only if it still holds our marker (never another process's). The all-valid read path
+  first checks the recorded PID: if that process no longer exists (Unix `kill(pid, 0)` →
+  `ESRCH`; e.g. a holder killed by a scheduler timeout never ran `Drop`), the lock is reaped
+  and acquisition retried at once — no prompt, regardless of age or interactivity. Reaping
+  renames the lock to a private name (atomic, so one contender wins) and deletes it only if
+  it still holds the content read; a lock that changed hands meanwhile is linked back.
+  Otherwise (live holder, unparseable content, or non-Unix where liveness is unknown) the
+  contender polls (~200ms); a **stale** lock (>60s) prompts on stderr to delete-and-continue
+  when interactive (TTY & not `-j`), else returns `TokenStoreError::LockHeld`. The PID check
+  is local-machine only, and PID reuse can make a dead holder look alive (→ the age-based
+  path). `Drop` removes the lock only if it still holds our marker (never another
+  process's). The all-valid read path
   takes no lock; atomic save (temp+fsync+rename) + the lock give lost-update-free
   read-modify-write.
 - **401 invalidation** — a rejected cached token surfaces as `ApiError::Unauthorized`
@@ -572,7 +581,8 @@ signed-in account. Test write operations against the private self-notes space
 - Routing/lock logic is testable offline without live creds: point `$XDG_STATE_HOME` at a
   temp dir with a `token-cache.json` (a bogus FRT exercises the FRT-first path and the
   recorded `invalid_grant` refusal — the file and FRT stay; a pre-seeded stale
-  `refresh.lock` + `-j` exercises `LockHeld`).
+  `refresh.lock` whose `pid` is a live process + `-j` exercises `LockHeld`; a dead `pid`
+  is reaped instead).
 
 ## 13. Release automation
 

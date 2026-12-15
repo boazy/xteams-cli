@@ -119,7 +119,7 @@ pub fn decrypt_value(enc: &[u8], key: &CookieKey) -> Option<String> {
 
 /// Unwrap a user-scoped DPAPI blob (the profile key) via `CryptUnprotectData`.
 fn dpapi_unprotect(blob: &[u8]) -> Result<Vec<u8>> {
-    let mut input = CRYPT_INTEGER_BLOB {
+    let input = CRYPT_INTEGER_BLOB {
         cbData: blob.len() as u32,
         pbData: blob.as_ptr().cast_mut(),
     };
@@ -134,7 +134,7 @@ fn dpapi_unprotect(blob: &[u8]) -> Result<Vec<u8>> {
     // Every unused optional/out parameter is a null pointer, as the API permits.
     let ok = unsafe {
         CryptUnprotectData(
-            &mut input,
+            &input,
             ptr::null_mut(),
             ptr::null(),
             ptr::null_mut(),

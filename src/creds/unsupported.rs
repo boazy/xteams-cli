@@ -9,8 +9,10 @@ use eyre::Result;
 
 use crate::error::CredsError;
 
-/// No key material on unsupported platforms.
-pub type CookieKey = ();
+/// No key material on unsupported platforms: a zero-length key, mirroring the
+/// byte-array keys of the real backends (never produced — [`derive_cookie_key`]
+/// always fails here).
+pub type CookieKey = [u8; 0];
 
 pub fn default_cookies_path() -> Result<PathBuf> {
     Err(CredsError::UnsupportedPlatform.into())

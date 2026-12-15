@@ -29,7 +29,7 @@ pub async fn dispatch(verb: TeamVerb, json: bool) -> Result<()> {
             bail!(
                 "`team join` is not implemented: the CSA join endpoint is unverified and joining \
                  is a write operation. `team list` and `team search` work."
-            )
+            );
         }
     }
 }

@@ -2589,7 +2589,6 @@ dependencies = [
  "color-eyre",
  "etcetera",
  "eyre",
- "hmac",
  "htmd",
  "html2text",
  "jiff",

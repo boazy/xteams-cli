@@ -114,6 +114,8 @@ submodule chosen by `#[cfg]`:
   (signed-in work profile; `--cookies` overrides).
 - **Decryption**: Chromium `v10`/`v11` values, **AES-128-CBC**, IV = 16 spaces.
   - Key = `PBKDF2-HMAC-SHA1(secret, salt="saltysalt", iterations=1003, len=16)`.
+  - Crypto crates `pbkdf2` (its `hmac` feature supplies HMAC), `sha1`, `aes`, `cbc`
+    are **macOS-only dependencies** (`cfg(target_os = "macos")` in `Cargo.toml`).
   - `secret` = Keychain generic password, service `"Microsoft Teams Safe Storage"`,
     account `"Microsoft Teams"`, read **in-process** via the `security-framework` crate
     (a **macOS-only dependency**; `passwords::get_generic_password`; GUI prompt on first
@@ -557,8 +559,9 @@ references but never run on a Windows host, so treat it as unverified.
 - **Decryption**: `v10`/`v11` values = 12-byte nonce ++ ciphertext ++ 16-byte GCM tag,
   **AES-256-GCM** (`aes-gcm`); then the shared M127 `SHA256(host)` handling.
 - **Deps**: `windows-sys` + `aes-gcm`, gated to `cfg(windows)` in `Cargo.toml`
-  (`security-framework` is likewise gated to `cfg(target_os = "macos")`), so other
-  targets pull neither and still build.
+  (`security-framework` and the macOS crypto crates `pbkdf2`/`sha1`/`aes`/`cbc` are
+  likewise gated to `cfg(target_os = "macos")`), so other targets pull neither set
+  and still build.
 - **Known gaps** (why it stays untested/limited):
   - **App-Bound Encryption (`v20`)**: Chromium ≥ 127 may store an
     `app_bound_encrypted_key` (extra SYSTEM/app-bound wrap) instead of `encrypted_key`;
@@ -567,9 +570,11 @@ references but never run on a Windows host, so treat it as unverified.
   - **File lock**: `ms-teams.exe`/`msedgewebview2.exe` hold the `Cookies` DB open, so
     the copy-to-temp read may fail unless Teams is closed.
 
-Verified only to **compile** against real `windows-sys`/`aes-gcm` for
-`x86_64-pc-windows-msvc` (isolated cross-check from macOS); runtime behavior is
-unconfirmed. The rest of the pipeline (authz → skypetoken → chat service) is unchanged.
+Verified only to **compile** (and pass `cargo clippy`) against real
+`windows-sys`/`aes-gcm` for `x86_64-pc-windows-msvc` (isolated cross-check of the
+`creds` platform modules — the full crate's C deps, `libsqlite3-sys`/`aws-lc-sys`,
+need a target C toolchain); runtime behavior is unconfirmed. The rest of the
+pipeline (authz → skypetoken → chat service) is unchanged.
 
 ## 12. Build / QA
 
